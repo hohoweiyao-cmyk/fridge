@@ -144,6 +144,14 @@
     border-color: var(--ink);
   }
   .btn.sm { padding: 4px 10px; font-size: 12px; }
+  .generation-settings summary { font-size: 14px; font-weight: 800; cursor: pointer; }
+  .generation-settings fieldset { border: 0; padding: 0; min-width: 0; }
+  .generation-settings .fields { display: grid; gap: 9px; margin-top: 12px; }
+  .generation-settings label { display: grid; gap: 4px; font-size: 12px; font-weight: 700; }
+  .generation-settings label.check { display: flex; align-items: center; color: var(--muted); }
+  .generation-settings h3 { margin: 6px 0 0; padding-top: 10px; border-top: 1px solid var(--border); font-size: 14px; }
+  .generation-status { font-size: 13px; line-height: 1.5; margin: 8px 0; }
+  .generation-settings input, .generation-settings select { min-width: 0; }
   .btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
   .chips {
@@ -602,9 +610,37 @@
         <span class="chip" onclick="toggleRecPref(this,'快手15分钟')">⚡ 快手15分钟</span>
         <span class="chip" onclick="toggleRecPref(this,'少油少辣照顾长辈小孩')">🍲 照顾长辈小孩</span>
       </div>
+      <p class="generation-status" id="generationStatus" aria-live="polite">生成方式待读取</p>
       <button class="btn accent" id="recMealBtn" style="width:100%;" onclick="recommendCurrentMeal()">🤖 按冰箱现存食材生成当餐食谱</button>
       <div id="mealRecResultEl" style="margin-top:10px;"></div>
     </div>
+
+    <details class="card generation-settings" id="generationSettings">
+      <summary>配置当餐生成方式</summary>
+      <form id="generationForm" onsubmit="saveGenerationConfig(event)" autocomplete="off">
+        <fieldset id="generationFields" disabled>
+          <div class="fields">
+            <label>优先引擎<select id="preferredEngine">
+              <option value="auto">自动 · 个人助手优先</option>
+              <option value="llm">自备大模型</option>
+              <option value="personal-agent">个人助手</option>
+            </select></label>
+            <h3>自备大模型</h3>
+            <label>服务地址（含版本路径）<input id="baseUrl" type="url" placeholder="https://llm.example.com/v1"></label>
+            <label>模型名称<input id="model" placeholder="服务商提供的模型 ID"></label>
+            <label>API 密钥<input id="apiKey" type="password" autocomplete="new-password" placeholder="已保存则留空表示不修改"></label>
+            <label class="check"><input id="clearApiKey" type="checkbox">清除已保存的模型密钥</label>
+            <h3>个人助手</h3>
+            <label>Webhook 地址<input id="agentEndpoint" type="url" placeholder="https://agent.example.com/meal"></label>
+            <label>鉴权令牌（可选）<input id="agentToken" type="password" autocomplete="new-password" placeholder="已保存则留空表示不修改"></label>
+            <label class="check"><input id="clearAgentToken" type="checkbox">清除已保存的助手令牌</label>
+            <button type="submit" class="btn">保存生成设置</button>
+          </div>
+        </fieldset>
+      </form>
+      <p class="generation-status" id="generationFeedback" role="status"></p>
+      <button type="button" class="btn outline sm" id="retryGenerationConfig" onclick="loadGenerationConfig()" hidden>重新读取设置</button>
+    </details>
 
     <!-- 家庭冰箱留言条 -->
     <div class="card">
@@ -761,6 +797,7 @@ function sortInventoryList(list) {
 }
 
 function formatExpiryPill(item) {
+  if (item && item.expiryStatus === "expired") return { text: "已过期", cls: "urgent" };
   if (item && item.expiryStatus === "no_expiry") return { text: "无保质期", cls: "neutral" };
   if (item && item.expiryStatus === "unknown") return { text: "日期未知", cls: "neutral" };
   if (!hasFiniteDays(item)) return { text: "日期未知", cls: "neutral" };
@@ -832,9 +869,10 @@ function saveKeyManual() {
   document.getElementById("authBanner").style.display = "none";
   showToast("✓ 家庭密钥已保存，正在加载…");
   loadLive();
+  if (CUR_PANE === "plan") loadGenerationConfig();
 }
 
-async function apiFetch(path, options) {
+async function apiFetch(path, options, onError) {
   const opts = Object.assign({ method: "GET", headers: {} }, options || {});
   if (FAMILY_KEY) opts.headers["X-Fridge-Key"] = FAMILY_KEY;
   if (opts.body && !opts.headers["Content-Type"]) opts.headers["Content-Type"] = "application/json";
@@ -846,17 +884,25 @@ async function apiFetch(path, options) {
       const resp = await fetch(base + path, opts);
       if (resp.status === 401) {
         document.getElementById("authBanner").style.display = "block";
+        if (onError) onError("请先输入家庭管理密钥。");
         showToast("需要管理密钥才能查看或修改，请从家庭群置顶链接打开");
         return null;
       }
-      if (resp.status >= 400 && resp.status < 500) {
+      if (resp.status >= 400 && (resp.status < 500 || onError)) {
         let errMsg = "";
         try {
           if ((resp.headers.get("content-type") || "").includes("application/json")) {
             const errBody = await resp.json();
-            errMsg = errBody.error || errBody.message || "";
+            if (resp.status >= 500 && (!errBody.error || errBody.error === "upstream_unreachable")) {
+              lastErr = "HTTP " + resp.status;
+              continue;
+            }
+            errMsg = errBody.message || errBody.error || "";
+            if (onError) onError(errMsg, errBody);
           } else {
+            if (resp.status >= 500) { lastErr = "HTTP " + resp.status; continue; }
             errMsg = await resp.text();
+            if (onError) onError(errMsg);
           }
         } catch (e) {}
         showToast("提交未通过：" + humanizeError(errMsg));
@@ -871,6 +917,7 @@ async function apiFetch(path, options) {
       lastErr = String(e);
     }
   }
+  if (onError) onError("网络暂时不稳，请稍后重试。");
   showToast("网络暂时不稳，请重试 (" + lastErr + ")");
   return null;
 }
@@ -890,7 +937,7 @@ async function loadLive() {
   if (!LAST_REC_DATA && STATE.dailyRecommendations && STATE.dailyRecommendations[todayKey]) {
     const dayRecs = STATE.dailyRecommendations[todayKey];
     const pickedRec = dayRecs[REC_SLOT] || dayRecs.dinner || dayRecs.lunch || dayRecs.breakfast || dayRecs.snack;
-    if (pickedRec && Array.isArray(pickedRec.dishes) && pickedRec.dishes.length > 0) {
+    if (pickedRec && pickedRec.engine !== "rules-fallback" && Array.isArray(pickedRec.dishes) && pickedRec.dishes.length > 0) {
       LAST_REC_DATA = pickedRec;
     }
   }
@@ -931,6 +978,7 @@ async function saveFullState() {
 
 function switchPane(p) {
   CUR_PANE = p;
+  if (p === "plan" && !generationLoaded) loadGenerationConfig();
   ["chat", "inv", "nut", "plan"].forEach(k => {
     document.getElementById("pane-" + k).classList.toggle("active", k === p);
     document.getElementById("nav-" + k).classList.toggle("active", k === p);
@@ -1268,15 +1316,80 @@ function toggleRecPref(el, pref) {
   }
 }
 
+let generationLoaded = false;
+let loadingGenerationConfig = false;
+const generationEl = id => document.getElementById(id);
+
+function showGenerationConfig(config) {
+  generationLoaded = true;
+  for (const key of ["preferredEngine", "baseUrl", "model", "agentEndpoint"]) generationEl(key).value = config[key];
+  const labels = {
+    "personal-agent": "已配置 · 个人助手",
+    "llm": "已配置 · 自备大模型",
+    "workers-ai": "未配置外部服务 · 使用内置 AI",
+    "recipe-library": "未配置外部服务 · 仅可使用菜谱库"
+  };
+  generationEl("generationStatus").textContent = labels[config.effectiveEngine] || "所选引擎尚未配齐，请完善生成设置。";
+  generationEl("recMealBtn").textContent = !config.effectiveEngine ? "完善生成设置" :
+    config.effectiveEngine === "recipe-library" ? "从菜谱库匹配当餐" : "生成当餐食谱";
+  generationEl("recMealBtn").dataset.configure = config.effectiveEngine ? "" : "yes";
+  generationEl("generationFeedback").textContent = "模型密钥" + (config.hasApiKey ? "已保存" : "未设置") +
+    " · 助手令牌" + (config.hasAgentToken ? "已保存" : "未设置");
+  generationEl("generationFields").disabled = false;
+  generationEl("retryGenerationConfig").hidden = true;
+}
+
+async function loadGenerationConfig() {
+  if (loadingGenerationConfig) return;
+  loadingGenerationConfig = true;
+  const cfg = await apiFetch("/api/generation-config", {}, msg => {
+    generationEl("generationStatus").textContent = "无法读取生成方式";
+    generationEl("generationFeedback").textContent = msg;
+  });
+  loadingGenerationConfig = false;
+  if (cfg && cfg.ok) showGenerationConfig(cfg);
+  else generationEl("retryGenerationConfig").hidden = false;
+}
+
+async function saveGenerationConfig(event) {
+  event.preventDefault();
+  if (!generationLoaded || generationEl("generationFields").disabled) return;
+  const patch = {};
+  for (const key of ["preferredEngine", "baseUrl", "model", "agentEndpoint"]) patch[key] = generationEl(key).value.trim();
+  for (const [key, clear] of [["apiKey", "clearApiKey"], ["agentToken", "clearAgentToken"]]) {
+    if (generationEl(clear).checked) patch[key] = "";
+    else if (generationEl(key).value) patch[key] = generationEl(key).value;
+    generationEl(key).value = "";
+  }
+  generationEl("generationFields").disabled = true;
+  const cfg = await apiFetch("/api/generation-config", { method: "POST", body: JSON.stringify(patch) },
+    msg => { generationEl("generationFeedback").textContent = msg; });
+  generationEl("generationFields").disabled = false;
+  if (!cfg || !cfg.ok) return;
+  generationEl("clearApiKey").checked = false;
+  generationEl("clearAgentToken").checked = false;
+  showGenerationConfig(cfg);
+  showToast("已保存当餐生成设置");
+}
+
 async function recommendCurrentMeal() {
   const btn = document.getElementById("recMealBtn");
   const box = document.getElementById("mealRecResultEl");
+  if (btn.dataset.configure) {
+    generationEl("generationSettings").open = true;
+    generationEl("preferredEngine").focus();
+    return;
+  }
   const old = btn.innerText;
   btn.disabled = true;
   btn.innerText = "🤖 正在结合冰箱库存与在家人数配菜…";
   const res = await apiFetch("/api/recommend-meal", {
     method: "POST",
     body: JSON.stringify({ slot: REC_SLOT, preference: REC_PREFS.join("、") })
+  }, (msg, error) => {
+    LAST_REC_DATA = null;
+    box.textContent = msg;
+    if (error && error.needsConfiguration) generationEl("generationSettings").open = true;
   });
   btn.disabled = false;
   btn.innerText = old;
@@ -1292,13 +1405,12 @@ async function pushOneRecToKindle(idx) {
   const dishes = (STATE.customDishes || [{ name: "", steps: "" }, { name: "", steps: "" }, { name: "", steps: "" }]).slice();
   const slotIdx = { breakfast: 0, lunch: 1, dinner: 2, snack: 2 }[LAST_REC_DATA.slot] ?? 2;
   dishes[slotIdx] = { name: slotPrefix + d.name, steps: d.steps };
-  await runPatch({ op: "set_today_dishes", dishes }, "✓ 已将「" + d.name + "」推上 Kindle 今日" + LAST_REC_DATA.slotLabel);
+  await runPatch([recommendationSaveAction(), { op: "set_today_dishes", dishes }], "✓ 已将「" + d.name + "」推上 Kindle 今日" + LAST_REC_DATA.slotLabel);
 }
 
 async function pushAllRecToKindle() {
   if (!LAST_REC_DATA || !LAST_REC_DATA.dishes || !LAST_REC_DATA.dishes.length) return;
-  const dishes = LAST_REC_DATA.dishes.slice(0, 3).map(d => ({ name: d.name, steps: d.steps }));
-  await runPatch({ op: "set_today_dishes", dishes }, "✓ 已将整套当餐食谱推上 Kindle 屏幕");
+  await runPatch({ ...recommendationSaveAction(), pushToKindle: true }, "✓ 已保存当餐食谱并推上 Kindle");
 }
 
 async function logRecMeal(idx) {
@@ -1317,9 +1429,8 @@ async function logRecMeal(idx) {
   }, "✓ 已将「" + d.name + "」记入今日全家营养");
 }
 
-async function saveRecToToday() {
-  if (!LAST_REC_DATA || !LAST_REC_DATA.dishes || !LAST_REC_DATA.dishes.length) return;
-  await runPatch({
+function recommendationSaveAction() {
+  return {
     op: "save_meal_recommendation",
     slot: LAST_REC_DATA.slot || REC_SLOT || "dinner",
     summary: LAST_REC_DATA.summary || "",
@@ -1327,7 +1438,12 @@ async function saveRecToToday() {
     homeCount: LAST_REC_DATA.homeCount,
     homeNames: LAST_REC_DATA.homeNames,
     engine: LAST_REC_DATA.engine || "web"
-  }, "✓ 已保存今日" + (LAST_REC_DATA.slotLabel || "当餐") + "推荐方案");
+  };
+}
+
+async function saveRecToToday() {
+  if (!LAST_REC_DATA || !LAST_REC_DATA.dishes || !LAST_REC_DATA.dishes.length) return;
+  await runPatch(recommendationSaveAction(), "✓ 已保存今日" + (LAST_REC_DATA.slotLabel || "当餐") + "推荐方案");
 }
 
 function renderMealRecommendations() {
@@ -1404,7 +1520,7 @@ async function triggerAiRecipes() {
     if (res.state) STATE = res.state;
     else if (STATE && Array.isArray(res.recipes)) STATE.recipes = res.recipes;
     renderAll();
-    showToast("✓ 已更新 AI 推荐菜谱池");
+    showToast(res.message || "✓ 已更新 AI 推荐菜谱池");
   }
 }
 
